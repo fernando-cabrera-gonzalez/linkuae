@@ -24,12 +24,13 @@
 #include "savestate.h"
 #include "linkuae.h"
 
-// Must match linkuae/python/linkuae/protocol.py (ctypes.sizeof(Shared) / Shared.data.offset).
-static_assert(offsetof(struct linkuae_shared, data) == 6872, "linkuae layout changed: update protocol.py");
-static_assert(sizeof(struct linkuae_shared) == 6872 + LINKUAE_DATA_SIZE, "linkuae layout changed: update protocol.py");
+// Must match linkuae/python/linkuae/protocol.py (ctypes.sizeof(Shared)): the window data starts there.
+static_assert(offsetof(struct linkuae_shared, n_regions) == 6872, "linkuae layout changed: update protocol.py");
+static_assert(sizeof(struct linkuae_shared) == 7068, "linkuae layout changed: update protocol.py");
 
 static HANDLE map_handle, frame_event, reply_event, client_process;
 static struct linkuae_shared *sh;
+static uint32_t data_size; // bytes of window data after the header, = sum of the regions
 static uint32_t client_pid_seen;
 static bool attached, open_failed, frame_pending, cpu_thread_warned;
 static bool hold_pending; // linkuae_wait: this frame waits for a client before running
@@ -50,6 +51,41 @@ static const int joy_events[2][7] = {
 	{ INPUTEVENT_JOY2_LEFT, INPUTEVENT_JOY2_RIGHT, INPUTEVENT_JOY2_UP, INPUTEVENT_JOY2_DOWN,
 	  INPUTEVENT_JOY2_FIRE_BUTTON, INPUTEVENT_JOY2_2ND_BUTTON, INPUTEVENT_JOY2_3RD_BUTTON }
 };
+
+static uint8_t *shared_data(void)
+{
+	return (uint8_t *)sh + sizeof(struct linkuae_shared);
+}
+
+static void add_region(struct linkuae_region *regions, uint32_t *n, uint32_t addr, uint32_t len, uint32_t type)
+{
+	if (len && *n < LINKUAE_MAX_REGIONS) {
+		regions[*n].addr = addr;
+		regions[*n].len = len;
+		regions[*n].type = type;
+		(*n)++;
+	}
+}
+
+// The machine's memory map from WinUAE's banks; returns the number of regions. Zorro fast RAM is not covered yet.
+static uint32_t build_regions(struct linkuae_region *regions)
+{
+	uint32_t n = 0;
+	add_region(regions, &n, 0x000000, chipmem_bank.allocated_size, LINKUAE_REGION_CHIP);
+	add_region(regions, &n, 0xc00000, bogomem_bank.allocated_size, LINKUAE_REGION_SLOW);
+	// The ROM bank is always mapped as 512K at $F80000; a 256K ROM fills both halves. Same test as the
+	// savestate code (memory.cpp, save_rom): equal halves = 256K, published once at $FC0000 (no mirror).
+	uint32_t rom = kickmem_bank.allocated_size;
+	if (kickmem_bank.baseaddr && rom) {
+		if (rom >= ROM_SIZE_512 && !memcmp(kickmem_bank.baseaddr, kickmem_bank.baseaddr + ROM_SIZE_256, ROM_SIZE_256))
+			add_region(regions, &n, 0xfc0000, ROM_SIZE_256, LINKUAE_REGION_ROM);
+		else if (rom >= ROM_SIZE_512)
+			add_region(regions, &n, 0xf80000, ROM_SIZE_512, LINKUAE_REGION_ROM);
+		else
+			add_region(regions, &n, 0x1000000 - rom, rom, LINKUAE_REGION_ROM);
+	}
+	return n;
+}
 
 static int64_t qpc_now(void)
 {
@@ -115,7 +151,7 @@ static void setup_windows(void)
 	for (uint32_t i = 0; i < n; i++) {
 		struct linkuae_window *w = &sh->windows[i];
 		uint32_t len = w->len;
-		if (!len || len > LINKUAE_DATA_SIZE - offset) {
+		if (!len || offset > data_size || len > data_size - offset) {
 			w->status = LINKUAE_ST_ERROR;
 			continue;
 		}
@@ -213,13 +249,25 @@ static void process_commands(void)
 	sh->stat_cmds++;
 }
 
+// True if the bank's memory can be copied straight from its buffer (xlateaddr = base + masked offset).
+// Directly mapped RAM/ROM qualifies, and so do chip, slow and Kickstart even when baseaddr_direct_r is NULL:
+// cycle-exact 68000 clears it so the CPU goes through the cycle-counting accessors (memory.cpp,
+// set_direct_memory), which a snapshot doesn't need. The A1000 bootstrap ROM maps the Kickstart differently.
+static bool copyable_bank(const addrbank &bank)
+{
+	if (&bank == &chipmem_bank || &bank == &bogomem_bank)
+		return bank.baseaddr != NULL;
+	if (&bank == &kickmem_bank)
+		return bank.baseaddr != NULL && !currprefs.cs_a1000ram;
+	return bank.baseaddr_direct_r && (bank.flags & (ABFLAG_RAM | ABFLAG_ROM | ABFLAG_ROMIN));
+}
+
 static void copy_window(const struct local_window *w)
 {
-	uint8_t *dst = sh->data + w->offset;
+	uint8_t *dst = shared_data() + w->offset;
 	addrbank &bank = get_mem_bank(w->addr);
-	// Fast path only for directly mapped RAM/ROM: xlateaddr on other banks can halt the CPU.
-	if (bank.baseaddr_direct_r && (bank.flags & (ABFLAG_RAM | ABFLAG_ROM | ABFLAG_ROMIN)) &&
-		valid_address(w->addr, w->len)) {
+	// Fast path only for banks known to be plain buffers: xlateaddr on other banks can halt the CPU.
+	if (copyable_bank(bank) && valid_address(w->addr, w->len)) {
 		memcpy(dst, get_real_address(w->addr), w->len);
 		return;
 	}
@@ -305,15 +353,25 @@ static bool wait_reply(void)
 
 static bool open_shared(void)
 {
-	map_handle = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(struct linkuae_shared), LINKUAE_MAP_NAME);
+	struct linkuae_region regions[LINKUAE_MAX_REGIONS];
+	uint32_t n_regions = build_regions(regions);
+	uint32_t size = 0;
+	for (uint32_t i = 0; i < n_regions; i++)
+		size += regions[i].len;
+	size_t total = sizeof(struct linkuae_shared) + size;
+
+	map_handle = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)total, LINKUAE_MAP_NAME);
 	if (!map_handle) {
 		write_log(_T("linkuae: CreateFileMapping failed, err=%d\n"), GetLastError());
 		return false;
 	}
 	bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
-	sh = (struct linkuae_shared *)MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(struct linkuae_shared));
+	sh = (struct linkuae_shared *)MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, total);
 	if (!sh) {
-		write_log(_T("linkuae: MapViewOfFile failed, err=%d\n"), GetLastError());
+		// An existing block keeps the size it was created with: one left open by a client of a
+		// previous run with less memory is too small for this machine.
+		write_log(existed ? _T("linkuae: MapViewOfFile failed, err=%d (block left open by a client, smaller than %u bytes?)\n")
+			: _T("linkuae: MapViewOfFile failed, err=%d (%u bytes)\n"), GetLastError(), (uint32_t)total);
 		CloseHandle(map_handle);
 		map_handle = NULL;
 		return false;
@@ -355,10 +413,13 @@ static bool open_shared(void)
 	uint32_t session = (uint32_t)qpc_now() | 1;
 	if (existed && session == sh->session_id)
 		session += 2;
-	memset(sh, 0, offsetof(struct linkuae_shared, data));
+	memset(sh, 0, sizeof(struct linkuae_shared));
+	data_size = size;
 	sh->version = LINKUAE_VERSION;
-	sh->total_size = sizeof(struct linkuae_shared);
-	sh->data_size = LINKUAE_DATA_SIZE;
+	sh->total_size = (uint32_t)total;
+	sh->data_size = size;
+	sh->n_regions = n_regions;
+	memcpy(sh->regions, regions, n_regions * sizeof(struct linkuae_region));
 	sh->emu_pid = GetCurrentProcessId();
 	sh->timeout_ms = currprefs.linkuae_timeout;
 	sh->qpc_freq_lo = (uint32_t)qpc_freq;
@@ -367,7 +428,9 @@ static bool open_shared(void)
 	sh->emu_running = 1;
 	MemoryBarrier();
 	sh->magic = LINKUAE_MAGIC; // last: client checks it to know the block is ready
-	write_log(_T("linkuae: shared memory ready (%u bytes)\n"), (uint32_t)sizeof(struct linkuae_shared));
+	write_log(_T("linkuae: shared memory ready (%u bytes, %u of window data in %u regions)\n"), (uint32_t)total, size, n_regions);
+	for (uint32_t i = 0; i < n_regions; i++)
+		write_log(_T("linkuae: region $%06X %u type %u\n"), regions[i].addr, regions[i].len, regions[i].type);
 	return true;
 }
 

@@ -5,7 +5,7 @@
 <p align="center">
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white">
   <img alt="Python 3.9+" src="https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white">
-  <img alt="Protocol v4" src="https://img.shields.io/badge/protocol-v4-ff8a3d">
+  <img alt="Protocol v5" src="https://img.shields.io/badge/protocol-v5-ff8a3d">
   <img alt="License: GPL-2.0" src="https://img.shields.io/badge/license-GPL--2.0-blue">
 </p>
 
@@ -32,7 +32,7 @@
 | | |
 |---|---|
 | 🔍 **Full state, every frame** | `pc`, `sr`, `d0-d7`, `a0-a7`, stacks, beam position and the 512 bytes of custom chips at `$DFF000`. |
-| 🧠 **Memory windows** | Up to 64 regions (1 MB in total) copied for you on each frame. |
+| 🧠 **Memory windows** | Up to 64 regions copied for you on each frame, up to the size of the machine's RAM + Kickstart ROM. The memory map (chip, slow, ROM) is published, so `link.regions` tells you what to ask for. |
 | 🕹️ **Input** | Joystick on ports 0 and 1, keyboard and mouse. |
 | ✏️ **Writes** | Memory (8/16/32 bits), registers `D0-A7` and custom chips, applied safely at an instruction boundary (`PC` and `SR` are read-only). |
 | 🔁 **Lockstep** | The emulator waits for your answer, so a slow client does not change the game: it only runs slower. Runs are not deterministic, though ([why](#determinism)). |
@@ -55,6 +55,9 @@ The [**Pulse**](../linkuae/demos/pulse/README.md) demo is a tiny original game t
 4. Watch the bot play at `http://127.0.0.1:8765/`, or switch it off and play yourself.
 
 <p align="center"><img src="assets/pulse-panel.png" alt="Pulse demo: game, bot view and live CPU state" width="60%"></p>
+
+> [!TIP]
+> Want an AI model to drive the emulator? The [**LinkUAE MCP**](../linkuae/mcp/README.md) server gives it the CPU, memory, keyboard, mouse and AmigaOS windows and gadgets as tools; the [Workbench](../linkuae/demos/wb/README.md) and [Deluxe Paint](../linkuae/demos/dpaint/README.md) demos build on it. They need your own Kickstart ROM and Amiga software.
 
 > [!TIP]
 > Want to see it on a real commercial game? The [**Battle Squadron**](../linkuae/demos/battlesquadron/README.md) demo is a bot for the 1989 shooter; [in the video](https://www.youtube.com/watch?v=IycfD-8ZWN4) it plays the whole game without losing a life. It needs your own Kickstart ROM and game disk.
@@ -105,7 +108,7 @@ with Link() as link:
 | Method | Purpose |
 |---|---|
 | `wait_frame()` · `step()` | Receive a frame · answer it |
-| `set_windows()` | Choose the memory regions to copy |
+| `set_windows()` · `regions` | Choose the memory regions to copy · the machine's memory map (chip, slow, ROM) |
 | `joy()` · `key()` · `mouse()` | Input |
 | `write_u8/16/32()` · `set_reg()` · `write_custom()` | Writes to memory, registers, custom chips |
 | `write_results()` · `stats()` · `emulator_present()` | Results, timing, detection |
@@ -188,6 +191,9 @@ linkuae/
 ├── python/linkuae/         Python client
 ├── demos/pulse/            game + bot + web panel
 ├── demos/battlesquadron/   bot + web panel for Battle Squadron (bring your own ROM and disk)
+├── demos/wb/               MCP server for Workbench 1.x (bring your own ROM and Workbench)
+├── demos/dpaint/           MCP server for Deluxe Paint IV (bring your own ROM, Workbench and DPaint)
+├── mcp/                    generic MCP server: inspect and drive WinUAE from an AI model
 └── tools/                  portable test folder generator
 ```
 

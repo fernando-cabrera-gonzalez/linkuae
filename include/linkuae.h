@@ -8,8 +8,10 @@
  * the emulator owns it the rest of the time, so no other locking is needed.
  * Layout shared with the Python client (linkuae/python/linkuae/protocol.py):
  * keep both in sync and bump LINKUAE_VERSION on any change.
- * All fields are host (little-endian) uint32 except custom[] and data[],
+ * All fields are host (little-endian) uint32 except custom[] and the window data,
  * which hold raw big-endian Amiga bytes.
+ * The block is this header followed by data_size bytes of window data, starting at
+ * sizeof(struct linkuae_shared). data_size covers the machine's memory map (regions[]).
  */
 #ifndef UAE_LINKUAE_H
 #define UAE_LINKUAE_H
@@ -21,11 +23,17 @@
 #define LINKUAE_REPLY_EVENT  "Local\\LinkUAE_Reply"
 
 #define LINKUAE_MAGIC        0x4541554c /* 'LUAE' */
-#define LINKUAE_VERSION      4
+#define LINKUAE_VERSION      5
 #define LINKUAE_MAX_WINDOWS  64
 #define LINKUAE_MAX_INPUTS   64
 #define LINKUAE_MAX_WRITES   256
-#define LINKUAE_DATA_SIZE    (1024 * 1024)
+#define LINKUAE_MAX_REGIONS  16
+
+/* linkuae_region.type */
+#define LINKUAE_REGION_CHIP 1 /* chip RAM at $000000 */
+#define LINKUAE_REGION_SLOW 2 /* slow ("bogo") RAM at $C00000 */
+#define LINKUAE_REGION_ROM  3 /* Kickstart ROM: $FC0000 if 256K (its $F80000 mirror is left out), else $F80000 */
+#define LINKUAE_REGION_FAST 4 /* reserved: Zorro fast RAM */
 
 /* joy[] bits */
 #define LINKUAE_JOY_LEFT  0x01
@@ -68,6 +76,10 @@ struct linkuae_write {
 	uint32_t status; /* filled by emulator */
 };
 
+struct linkuae_region {
+	uint32_t addr, len, type;
+};
+
 struct linkuae_shared {
 	/* header, emulator-owned */
 	uint32_t magic, version, total_size, data_size;
@@ -101,8 +113,11 @@ struct linkuae_shared {
 	uint32_t stat_waits, stat_timeouts, stat_last_wait_us, stat_max_wait_us;
 	uint32_t stat_cmds, stat_publish_us;
 
-	/* memory window data */
-	uint8_t data[LINKUAE_DATA_SIZE];
+	/* memory map, emulator-owned, set when the block is created; data_size is the sum of the lengths */
+	uint32_t n_regions;
+	struct linkuae_region regions[LINKUAE_MAX_REGIONS];
+
+	/* followed by data_size bytes of memory window data */
 };
 
 #ifdef WITH_LINKUAE

@@ -6,11 +6,14 @@ FRAME_EVENT = "Local\\LinkUAE_Frame"
 REPLY_EVENT = "Local\\LinkUAE_Reply"
 
 MAGIC = 0x4541554C  # 'LUAE'
-VERSION = 4
+VERSION = 5
 MAX_WINDOWS = 64
 MAX_INPUTS = 64
 MAX_WRITES = 256
-DATA_SIZE = 1024 * 1024
+MAX_REGIONS = 16
+
+REGION_CHIP, REGION_SLOW, REGION_ROM, REGION_FAST = 1, 2, 3, 4  # FAST: reserved (Zorro)
+REGION_NAMES = {REGION_CHIP: "chip", REGION_SLOW: "slow", REGION_ROM: "rom", REGION_FAST: "fast"}
 
 JOY_LEFT, JOY_RIGHT, JOY_UP, JOY_DOWN = 0x01, 0x02, 0x04, 0x08
 JOY_FIRE, JOY_FIRE2, JOY_FIRE3 = 0x10, 0x20, 0x40
@@ -36,6 +39,10 @@ class Write(C.Structure):
     _fields_ = [("kind", u32), ("addr", u32), ("value", u32), ("status", u32)]
 
 
+class Region(C.Structure):
+    _fields_ = [("addr", u32), ("len", u32), ("type", u32)]
+
+
 class Shared(C.Structure):
     _fields_ = [
         ("magic", u32), ("version", u32), ("total_size", u32), ("data_size", u32),
@@ -57,5 +64,9 @@ class Shared(C.Structure):
         ("windows", Window * MAX_WINDOWS),
         ("stat_waits", u32), ("stat_timeouts", u32), ("stat_last_wait_us", u32), ("stat_max_wait_us", u32),
         ("stat_cmds", u32), ("stat_publish_us", u32),
-        ("data", C.c_uint8 * DATA_SIZE),
+        ("n_regions", u32), ("regions", Region * MAX_REGIONS),
     ]
+    # followed by data_size bytes of window data, from offset sizeof(Shared)
+
+
+assert C.sizeof(Shared) == 7068, "layout changed: update include/linkuae.h"

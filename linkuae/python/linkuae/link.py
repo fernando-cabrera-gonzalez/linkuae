@@ -22,11 +22,14 @@ _k32.SetEvent.argtypes = [W.HANDLE]
 _k32.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
 _k32.WaitForSingleObject.restype = W.DWORD
 _k32.CloseHandle.argtypes = [W.HANDLE]
+_k32.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+_k32.OpenProcess.restype = W.HANDLE
 _k32.QueryPerformanceCounter.argtypes = [C.POINTER(C.c_int64)]
 
 FILE_MAP_ALL_ACCESS = 0xF001F
 EVENT_MODIFY_STATE = 0x0002
 SYNCHRONIZE = 0x00100000
+WAIT_TIMEOUT = 0x102
 
 _REG_NAMES = {f"d{i}": i for i in range(8)} | {f"a{i}": 8 + i for i in range(8)} | {"sp": 15}
 
@@ -140,23 +143,33 @@ class Link:
             if time.monotonic() > deadline:
                 raise EmulatorGone("LinkUAE not found (is linkuae=true set?)")
             time.sleep(0.2)
-        self._view = _k32.MapViewOfFile(self._map, FILE_MAP_ALL_ACCESS, 0, 0, C.sizeof(P.Shared))
+        # 0 = the whole block: header + window data, whose size depends on the machine's memory
+        self._view = _k32.MapViewOfFile(self._map, FILE_MAP_ALL_ACCESS, 0, 0, 0)
         if not self._view:
             raise OSError(C.get_last_error(), "MapViewOfFile failed")
         self.sh = P.Shared.from_address(self._view)
-        self._data = self._view + P.Shared.data.offset
+        self._data = self._view + C.sizeof(P.Shared)                    # window data right after the header
         while self.sh.magic != P.MAGIC or not self.sh.emu_running:
             if time.monotonic() > deadline:
                 raise EmulatorGone("linkuae block not ready")
             time.sleep(0.05)
+        # A block whose emulator was killed (no linkuae_close) still says emu_running: check the process.
+        # Holding such a block would also stop a new emulator with more memory from creating its own.
+        self._emu_proc = _k32.OpenProcess(SYNCHRONIZE, False, self.sh.emu_pid)
+        if not self._emu_alive():
+            raise EmulatorGone(f"the emulator that created the block (pid {self.sh.emu_pid}) is gone")
         if self.sh.version != P.VERSION:
             raise RuntimeError(f"protocol version {self.sh.version}, client expects {P.VERSION}")
+        self.data_size = self.sh.data_size
         access = EVENT_MODIFY_STATE | SYNCHRONIZE
         self._frame_ev = _k32.OpenEventW(access, False, P.FRAME_EVENT)
         self._reply_ev = _k32.OpenEventW(access, False, P.REPLY_EVENT)
         if not self._frame_ev or not self._reply_ev:
             raise OSError(C.get_last_error(), "OpenEvent failed")
         self.qpc_freq = self.sh.qpc_freq_lo | (self.sh.qpc_freq_hi << 32)
+
+    def _emu_alive(self):
+        return bool(self._emu_proc) and _k32.WaitForSingleObject(self._emu_proc, 0) == WAIT_TIMEOUT
 
     def _attach(self):
         # Only a frame published from now on is ours: the one in the block may be old.
@@ -178,7 +191,7 @@ class Link:
             self.sh = None
             _k32.UnmapViewOfFile(self._view)
             self._view = None
-        for name in ("_frame_ev", "_reply_ev", "_map"):
+        for name in ("_frame_ev", "_reply_ev", "_map", "_emu_proc"):
             handle = getattr(self, name, None)
             if handle:
                 _k32.CloseHandle(handle)
@@ -193,6 +206,13 @@ class Link:
     @property
     def attached(self):
         return bool(self.sh.client_attached)
+
+    @property
+    def regions(self):
+        """The machine's memory map: [(addr, length, "chip" | "slow" | "rom")]. Together the regions fill the
+        window data exactly: set_windows([(a, n) for a, n, _ in link.regions]) makes the whole machine readable."""
+        sh = self.sh
+        return [(r.addr, r.len, P.REGION_NAMES.get(r.type, str(r.type))) for r in sh.regions[:sh.n_regions]]
 
     @property
     def has_frame(self):
@@ -214,7 +234,7 @@ class Link:
         sh = self.sh
         deadline = time.monotonic() + timeout
         while True:
-            if not sh.emu_running:
+            if not sh.emu_running or not self._emu_alive():                # closed, or killed without closing
                 raise EmulatorGone("emulator closed linkuae")
             if sh.session_id != self._session or not sh.client_attached:
                 # Emulator restarted, or it dropped us (reply timeout, crash detection).
@@ -236,7 +256,7 @@ class Link:
             raise ValueError("too many windows")
         out, off = [], 0
         for addr, length in windows:
-            if length <= 0 or off + length > P.DATA_SIZE:
+            if length <= 0 or off + length > self.data_size:
                 raise ValueError(f"window ${addr:06X}+{length} does not fit")
             out.append((addr, length, off))
             off += (length + 3) & ~3
